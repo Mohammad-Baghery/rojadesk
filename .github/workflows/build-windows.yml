@@ -1,0 +1,310 @@
+# Builds the branded Windows x64 installer. The steps follow build-for-windows-flutter in
+# flutter-build.yml: when updating from upstream, carry changes of that job over to this file.
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VERSION: "1.5.5"
+
+jobs:
+  brand:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Test and validate the brand
+        run: |
+          python3 -m unittest discover -s branding -p 'test_*.py'
+          python3 branding/apply_brand.py
+          test -f flutter/assets/icon.png || { echo '::error::run branding/make_icons.py and commit the icons'; exit 1; }
+
+  bridge:
+    needs: brand
+    uses: ./.github/workflows/bridge.yml
+
+  topmost-window:
+    needs: brand
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  windows:
+    needs: [bridge, topmost-window]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      # brand.json is the only file to edit, also from the GitHub web page.
+      - name: Apply the brand
+        shell: bash
+        run: python branding/apply_brand.py --github-env "$GITHUB_ENV"
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      # https://github.com/flutter/flutter/issues/155685
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      # Saves rebuilding ffmpeg and the codecs in every run after the first.
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r log; do
+              echo "== $log"
+              cat "$log"
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Build the app
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE -ne 0) { throw "build.py exited with $LASTEXITCODE" }
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+          mv ./rustdesk/rustdesk.exe "./rustdesk/$env:BRAND_EXE"
+
+      - name: Add the virtual display and printer drivers
+        run: |
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          mv -Force .\usbmmidd_v2 ./rustdesk
+
+          Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile printer_driver.zip
+          if ((Get-FileHash printer_driver.zip -Algorithm SHA256).Hash -ne 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5') { throw 'printer_driver.zip: SHA-256 mismatch' }
+          Expand-Archive printer_driver.zip -DestinationPath .
+          mkdir ./rustdesk/drivers
+          mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+
+          Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
+          if ((Get-FileHash printer_driver_adapter.zip -Algorithm SHA256).Hash -ne 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781') { throw 'printer_driver_adapter.zip: SHA-256 mismatch' }
+          Expand-Archive printer_driver_adapter.zip -DestinationPath .
+          mv -Force .\printer_driver_adapter.dll ./rustdesk
+
+      - name: Add the privacy mode window
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: topmostwindow-artifacts-x64
+          path: "./rustdesk"
+
+      - name: Check the built app
+        shell: powershell
+        run: |
+          $exe = ".\rustdesk\$env:BRAND_EXE"
+          $version = (& $exe --version | Out-String).Trim()
+          if ($version -cne $env:VERSION) { throw "the app reports version '$version', expected '$env:VERSION'" }
+          $product = (Get-Item $exe).VersionInfo.ProductName
+          if ($product -cne $env:BRAND_APP_NAME) { throw "the app is named '$product', expected '$env:BRAND_APP_NAME'" }
+
+      # One file, two names: the packed app opens its installer when its name ends with install.exe.
+      - name: Build the portable app and the installer
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/$BRAND_EXE"
+          popd
+          mkdir -p ./output
+          cp ./target/release/rustdesk-portable-packer.exe "./output/$BRAND_APP_NAME-$VERSION-portable.exe"
+          cp ./target/release/rustdesk-portable-packer.exe "./output/$BRAND_APP_NAME-$VERSION-install.exe"
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Generate the MSI sources
+        shell: bash
+        working-directory: res/msi
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: python preprocess.py -d ../../rustdesk --app-name "$BRAND_APP_NAME" -m "$BRAND_COMPANY" --custom-arp "$BRAND_MSI_LINKS"
+
+      - name: Build the MSI
+        working-directory: res/msi
+        run: |
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw "msbuild exited with $LASTEXITCODE" }
+          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+          mv $msi.FullName "../../output/$env:BRAND_APP_NAME-$env:VERSION.msi"
+
+      - name: Write checksums
+        shell: bash
+        working-directory: output
+        run: sha256sum * | tee SHA256SUMS.txt
+
+      - name: Upload the installers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.BRAND_APP_NAME }}-windows-x64
+          path: output
+          if-no-files-found: error
+
+  # Installs the result on a clean Windows and connects it to itself. The screenshots show the
+  # ID and password of a machine that is deleted when the job ends.
+  smoke-test:
+    needs: windows
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Download the installers
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: "*-windows-x64"
+          merge-multiple: true
+          path: app
+
+      - name: Install with the EXE
+        run: |
+          $installer = Get-Item .\app\*-install.exe
+          $name = (Get-Item $installer).VersionInfo.ProductName
+          "APP=$name" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Start-Process $installer.FullName -ArgumentList '--silent-install'
+          $exe = "$env:ProgramFiles\$name\$name.exe"
+          $deadline = (Get-Date).AddMinutes(3)
+          do {
+            Start-Sleep 3
+            $service = Get-Service $name -ErrorAction SilentlyContinue
+          } until (((Test-Path $exe) -and $service.Status -eq 'Running') -or (Get-Date) -gt $deadline)
+          if (-not (Test-Path $exe)) { throw "$exe was not installed" }
+          if ($service.Status -ne 'Running') { throw "the $name service is not running" }
+          Write-Output "installed $name $((& $exe --version | Out-String).Trim()), service is running"
+
+      - name: Connect the app to itself
+        run: |
+          $exe = "$env:ProgramFiles\$env:APP\$env:APP.exe"
+          $password = 'T' + [guid]::NewGuid().ToString('N').Substring(0, 15)
+          Write-Output "::add-mask::$password"
+          & $exe --password $password | Out-String
+          & $exe --option direct-server Y | Out-String
+          $deadline = (Get-Date).AddMinutes(1)
+          do { Start-Sleep 2; $listening = Get-NetTCPConnection -LocalPort 21118 -State Listen -ErrorAction SilentlyContinue }
+          until ($listening -or (Get-Date) -gt $deadline)
+          if (-not $listening) { throw 'direct access is not listening on 21118' }
+
+          Start-Process $exe
+          Start-Sleep 10
+          Start-Process $exe -ArgumentList '--connect', '127.0.0.1:21118', '--password', $password
+          Start-Sleep 25
+
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $bitmap.Save("$PWD\shots\connected.png")
+
+          $session = Get-NetTCPConnection -RemotePort 21118 -State Established -ErrorAction SilentlyContinue
+          if (-not $session) { throw 'no established session on 21118' }
+          Write-Output 'remote session established'
+
+      - name: Uninstall, then install with the MSI
+        run: |
+          $exe = "$env:ProgramFiles\$env:APP\$env:APP.exe"
+          Start-Process $exe -ArgumentList '--uninstall'
+          $deadline = (Get-Date).AddMinutes(2)
+          do { Start-Sleep 3 } until (-not (Get-Service $env:APP -ErrorAction SilentlyContinue) -or (Get-Date) -gt $deadline)
+          if (Get-Service $env:APP -ErrorAction SilentlyContinue) { throw 'the service is still there after uninstalling' }
+          Start-Sleep 5
+
+          $msi = (Get-Item .\app\*.msi).FullName
+          $process = Start-Process msiexec -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart', '/l*v', 'msi.log' -Wait -PassThru
+          if ($process.ExitCode -notin 0, 3010) { Get-Content msi.log -Tail 60; throw "msiexec exited with $($process.ExitCode)" }
+          if (-not (Test-Path $exe)) { throw "the MSI did not install $exe" }
+          Write-Output 'MSI installed'
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: smoke-test
+          path: |
+            shots
+            msi.log
+          if-no-files-found: ignore
