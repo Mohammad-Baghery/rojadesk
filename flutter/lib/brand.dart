@@ -2,7 +2,7 @@
 const kBrandCompany = 'RojaDesk';
 const kBrandWebsiteUrl = '';
 const kBrandPrivacyUrl = '';
-const kBrandSourceUrl = '';
+const kBrandSourceUrl = 'https://github.com/Mohammad-Baghery/rojadesk';
 
 /// Shown by the installer. Falls back to the license the app is published under.
 const kBrandAgreementUrl = kBrandPrivacyUrl != ''
