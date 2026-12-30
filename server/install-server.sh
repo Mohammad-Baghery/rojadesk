@@ -4,6 +4,8 @@
 #   sudo bash install-server.sh rd.example.com
 #
 # Safe to run again: the server keys in /var/lib/remote-server are kept.
+# Safe next to other services: it installs no packages, restarts only its own two services and
+# caps their memory, CPU share and relay bandwidth. Undo with uninstall-server.sh.
 # If the VPS cannot reach GitHub, put the release zip next to this script first.
 set -euo pipefail
 
@@ -11,6 +13,9 @@ VERSION="1.1.16"
 BIN_DIR="/opt/remote-server"
 DATA_DIR="/var/lib/remote-server"
 SERVICE_USER="remote-server"
+# Relay limits in Mbit/s: all sessions together, and one session.
+TOTAL_MBIT="${TOTAL_MBIT:-100}"
+SINGLE_MBIT="${SINGLE_MBIT:-30}"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -19,7 +24,15 @@ ADDRESS="${1:-}"
 [[ "$ADDRESS" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
   || die "usage: sudo bash install-server.sh <domain or public IPv4>"
 command -v systemctl >/dev/null || die "systemd is required"
-command -v apt-get >/dev/null || die "only Ubuntu and Debian are supported"
+for tool in curl python3 sha256sum ss; do
+  command -v "$tool" >/dev/null || die "$tool is missing, install it first"
+done
+[[ "$TOTAL_MBIT" =~ ^[1-9][0-9]*$ && "$SINGLE_MBIT" =~ ^[1-9][0-9]*$ ]] \
+  || die "TOTAL_MBIT and SINGLE_MBIT must be whole numbers"
+for port in 21115 21116 21117 21118 21119; do
+  other="$(ss -Hlntup "sport = :$port" | grep -vE '"hbb[sr]"' || true)"
+  [ -z "$other" ] || die "port $port is already used by another program"
+done
 
 # SHA-256 digests as published by GitHub for release 1.1.16.
 case "$(uname -m)" in
@@ -34,9 +47,6 @@ case "$(uname -m)" in
   *) die "unsupported CPU: $(uname -m)" ;;
 esac
 
-apt-get update -qq
-apt-get install -y -qq ca-certificates curl unzip >/dev/null
-
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,7 +58,7 @@ else
     || die "download failed; copy $ZIP next to this script and run it again"
 fi
 echo "$SHA256  $WORK/$ZIP" | sha256sum -c --quiet - || die "$ZIP is damaged or not the expected version"
-unzip -q "$WORK/$ZIP" -d "$WORK/unpacked"
+python3 -m zipfile -e "$WORK/$ZIP" "$WORK/unpacked"
 
 id "$SERVICE_USER" >/dev/null 2>&1 \
   || useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
@@ -83,6 +93,9 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=$DATA_DIR
+MemoryMax=256M
+CPUWeight=50
+Environment=TOTAL_BANDWIDTH=$TOTAL_MBIT SINGLE_BANDWIDTH=$SINGLE_MBIT
 
 [Install]
 WantedBy=multi-user.target

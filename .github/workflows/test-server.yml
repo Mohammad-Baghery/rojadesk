@@ -1,0 +1,66 @@
+# Runs the server scripts on a clean Ubuntu machine, never on the real server.
+name: Test server scripts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install behind an active firewall
+        run: |
+          sudo ufw allow 22/tcp
+          sudo ufw --force enable
+          dpkg -l | sha256sum > "$RUNNER_TEMP/packages"
+          sudo ufw status | grep -v 2111 > "$RUNNER_TEMP/firewall"
+          sudo bash server/install-server.sh rd.example.com | tee "$RUNNER_TEMP/first"
+
+      - name: Check services, ports, limits and firewall
+        run: |
+          set -x
+          sudo ss -Hlntup | grep -E ':2111[5-9] ' || true
+          for port in 21115 21116 21117; do timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port"; done
+          sudo ss -Hlnup 'sport = :21116' | grep -q hbbs
+          test "$(systemctl show -p MemoryMax --value remote-hbbr)" = 268435456
+          test "$(ps -o user:20= -p "$(systemctl show -p MainPID --value remote-hbbs)")" = remote-server
+          sudo journalctl -u remote-hbbr --no-pager | grep -F 'TOTAL_BANDWIDTH: 100Mb/s'
+          sudo journalctl -u remote-hbbr --no-pager | grep -F 'SINGLE_BANDWIDTH: 30Mb/s'
+          sudo ufw status | grep -F 21115:21117/tcp
+          sudo ufw status | grep -F 21116/udp
+          dpkg -l | sha256sum | diff - "$RUNNER_TEMP/packages"
+
+      - name: Install again and keep the key
+        run: |
+          sudo bash server/install-server.sh rd.example.com > "$RUNNER_TEMP/second"
+          diff <(grep server_public_key "$RUNNER_TEMP/first") <(grep server_public_key "$RUNNER_TEMP/second")
+
+      - name: Refuse a port that another program uses
+        run: |
+          sudo systemctl stop remote-hbbs remote-hbbr
+          python3 -m http.server 21117 >/dev/null 2>&1 &
+          other=$!
+          sleep 2
+          if sudo bash server/install-server.sh rd.example.com; then exit 1; fi
+          kill "$other"
+
+      - name: Uninstall
+        run: |
+          sudo bash server/uninstall-server.sh
+          test ! -e /etc/systemd/system/remote-hbbs.service
+          test ! -e /opt/remote-server
+          sudo test -s /var/lib/remote-server/id_ed25519
+          sudo ufw status | grep -v 2111 | diff - "$RUNNER_TEMP/firewall"
+          if sudo ufw status | grep 2111; then exit 1; fi
+
+      - name: Service logs
+        if: failure()
+        run: sudo journalctl -u remote-hbbs -u remote-hbbr --no-pager | tail -80
