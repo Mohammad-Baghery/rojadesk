@@ -1,14 +1,35 @@
 # Runs the server scripts on a clean Ubuntu machine, never on the real server.
+# With a host, it only checks that the ports of that running server can be reached.
 name: Test server scripts
 
 on:
   workflow_dispatch:
+    inputs:
+      host:
+        description: Domain or IP of a running server to check instead
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
+  probe:
+    if: inputs.host != ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check the ports from outside
+        env:
+          HOST: ${{ inputs.host }}
+        run: python3 server/probe.py "$HOST"
+
   install:
+    if: inputs.host == ''
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
@@ -23,6 +44,9 @@ jobs:
           dpkg -l | sha256sum > "$RUNNER_TEMP/packages"
           sudo ufw status | grep -v 2111 > "$RUNNER_TEMP/firewall"
           sudo bash server/install-server.sh rd.example.com | tee "$RUNNER_TEMP/first"
+
+      - name: Probe script agrees with the running services
+        run: python3 server/probe.py 127.0.0.1
 
       - name: Check services, ports, limits and firewall
         run: |
